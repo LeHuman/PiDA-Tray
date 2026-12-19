@@ -439,6 +439,23 @@ pub(crate) fn focus_flyout_window(frame: &eframe::Frame) {
 #[cfg(not(windows))]
 pub(crate) fn focus_flyout_window(_frame: &eframe::Frame) {}
 
+/// Physical client-area size of the flyout window, if it can be queried.
+#[cfg(windows)]
+pub(crate) fn flyout_client_size(frame: &eframe::Frame) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    let hwnd = hwnd_from_frame(frame)?;
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect).ok()? };
+    Some((rect.right - rect.left, rect.bottom - rect.top))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn flyout_client_size(_frame: &eframe::Frame) -> Option<(i32, i32)> {
+    None
+}
+
 /// Whether this window actually owns the Win32 foreground.
 ///
 /// egui's `viewport().focused` is only as good as the windowing layer's own

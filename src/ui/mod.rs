@@ -89,6 +89,14 @@ pub struct PiDaTrayApp {
 
     visible: bool,
     reveal_phase: RevealPhase,
+    /// A reveal waiting for egui to apply a scale correction (`settle` flag).
+    pending_show: Option<bool>,
+    /// The parked frame predates the last scale correction, so the next
+    /// reveal has to resize and repaint through the settle path.
+    force_settle: bool,
+    /// A scale correction was requested last pass; re-check the window size
+    /// once egui applies it.
+    resync_pending: bool,
     /// Logical position to reveal at, consumed on the next tick.
     pending_reveal: Option<egui::Pos2>,
     view: View,
@@ -135,6 +143,8 @@ pub struct PiDaTrayApp {
     eased_from: f32,
     /// Last applied window region, including the client size it was built for.
     region: Option<crate::WindowRegion>,
+    /// Scale the window's min/max track sizes were last expressed at.
+    track_limits_ppp: f32,
     /// Content-fit card heights measured last session, used to size the next
     /// canvas before anything is laid out.
     devices_card_h: f32,
@@ -187,6 +197,9 @@ impl PiDaTrayApp {
             tray,
             visible: false,
             reveal_phase: RevealPhase::Hidden,
+            pending_show: None,
+            force_settle: false,
+            resync_pending: false,
             pending_reveal: None,
             view: View::Devices,
             anchor: None,
@@ -210,6 +223,7 @@ impl PiDaTrayApp {
             view_dir: 0.0,
             eased_from: 0.0,
             region: None,
+            track_limits_ppp: 0.0,
             devices_card_h: 0.0,
             settings_card_h: 0.0,
             resize_drag: None,
@@ -263,6 +277,53 @@ impl PiDaTrayApp {
         }
     }
 
+    fn send_track_limits(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(
+            FLYOUT_OUTER_WIDTH,
+            FLYOUT_MIN_HEIGHT,
+        )));
+        ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(
+            FLYOUT_OUTER_WIDTH,
+            FLYOUT_MAX_HEIGHT,
+        )));
+    }
+
+    /// Restate the window's min/max track sizes whenever the scale changes:
+    /// winit converted the originals with whatever scale it had at startup.
+    fn sync_track_limits(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        if (ppp - self.track_limits_ppp).abs() > 0.001 {
+            self.send_track_limits(ctx);
+            self.track_limits_ppp = ppp;
+        }
+    }
+
+    /// Re-derive egui's scale from the monitor under the tray anchor.
+    ///
+    /// While hidden the flyout is parked off-screen, so it never receives
+    /// `WM_DPICHANGED` when the desktop scale changes (an RDP session ending,
+    /// for example). Winit then keeps reporting the old scale and the flyout
+    /// opens at the wrong physical size. Trust the monitor instead.
+    ///
+    /// Fallback for a scale mismatch found mid-pass (the anchor was only just
+    /// set): returns `true` when corrected, with the new zoom factor taking
+    /// effect on egui's next pass.
+    fn sync_scale(&mut self, ctx: &egui::Context) -> bool {
+        let Some(target) = self
+            .anchor
+            .and_then(|(x, y)| tray::monitor_dpi_scale_at(x, y))
+        else {
+            return false;
+        };
+        if (target - ctx.pixels_per_point()).abs() <= 0.001 {
+            return false;
+        }
+        ctx.set_pixels_per_point(target);
+        self.force_settle = true;
+        self.resync_pending = true;
+        true
+    }
+
     /// Client height for the shown session: the tallest card the content can
     /// need, so no transition has to resize the visible window. A dragged
     /// height only ever shrinks the card, so it can never exceed this.
@@ -309,6 +370,16 @@ impl PiDaTrayApp {
             return;
         }
 
+        // Usually corrected before the pass by `raw_input_hook`. If the anchor
+        // only just arrived, the new zoom factor applies on the next pass and
+        // this frame's viewport commands would still convert with the old
+        // scale, so retry the reveal then.
+        if self.sync_scale(ctx) {
+            self.pending_show = Some(settle);
+            ctx.request_repaint();
+            return;
+        }
+
         // Refresh the work-area cap for the monitor this flyout is opening on
         // before anything is derived from it.
         let _ = self.compute_placement_px(ctx, self.canvas_height);
@@ -326,7 +397,6 @@ impl PiDaTrayApp {
         let pos = self.compute_placement(ctx, target);
 
         self.visible = true;
-        self.view = View::Devices;
         self.view_mix = 0.0;
         self.view_from_height = None;
         self.view_dir = 0.0;
@@ -351,17 +421,18 @@ impl PiDaTrayApp {
         // in one tick instead of waiting for viewport commands to round-trip.
         // A different monitor scale makes the parked frame the wrong size, so
         // that case goes through `Settling` instead.
-        let same_scale = self
-            .anchor
-            .and_then(|anchor| tray::monitor_dpi_scale_at(anchor.0, anchor.1))
-            .is_none_or(|scale| (scale - ctx.pixels_per_point()).abs() <= f32::EPSILON);
+        let parked_matches = ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| {
+            (r.width() - FLYOUT_OUTER_WIDTH).abs() <= 1.0 && (r.height() - target).abs() <= 1.0
+        });
         let fast = cfg!(windows)
             && !settle
             && !unmeasured
-            && same_scale
+            && !self.force_settle
+            && parked_matches
             && self.painted_once
             && pos.is_some()
             && (target - previous_height).abs() <= f32::EPSILON;
+        self.force_settle = false;
         if fast {
             self.pending_reveal = pos;
             self.reveal_phase = RevealPhase::RevealNow;
@@ -461,6 +532,7 @@ impl PiDaTrayApp {
         if self.visible {
             self.hide(ctx)
         } else {
+            self.view = View::Devices;
             self.show(ctx, anchor, false)
         }
     }
@@ -943,10 +1015,22 @@ impl PiDaTrayApp {
             }
             // Uncloak only once the window really has the canvas size: the
             // frame that is revealed must be laid out for the window it lands
-            // in. The counter is the escape hatch for an OS-adjusted size.
-            let landed = ctx
-                .input(|i| i.viewport().inner_rect.map(|r| r.height()))
-                .is_some_and(|h| (h - self.canvas_height).abs() <= 1.0);
+            // in. Query the native client area because egui's own rect was
+            // measured with the scale from before a correction. The counter is
+            // the escape hatch for an OS-adjusted size.
+            let ppp = ctx.pixels_per_point().max(0.5);
+            let want = (
+                (FLYOUT_OUTER_WIDTH * ppp).round() as i32,
+                (self.canvas_height * ppp).round() as i32,
+            );
+            let landed = crate::flyout_client_size(frame)
+                .map(|(w, h)| (w - want.0).abs() <= 2 && (h - want.1).abs() <= 2)
+                .unwrap_or_else(|| {
+                    ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| {
+                        (r.width() - FLYOUT_OUTER_WIDTH).abs() <= 1.0
+                            && (r.height() - self.canvas_height).abs() <= 1.0
+                    })
+                });
             self.settle_frames += 1;
             if landed || self.settle_frames > 4 {
                 self.place(&ctx, self.canvas_height);
@@ -954,6 +1038,12 @@ impl PiDaTrayApp {
                 self.reveal_phase = RevealPhase::ReadyToUncloak;
                 ctx.request_repaint();
             } else {
+                // Re-issue the resize in case the first request raced a scale
+                // change or was dropped.
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                    FLYOUT_OUTER_WIDTH,
+                    self.canvas_height,
+                )));
                 ctx.request_repaint();
                 return;
             }
@@ -1102,10 +1192,62 @@ impl eframe::App for PiDaTrayApp {
         [0.0; 4] // fully transparent window behind the rounded card
     }
 
+    /// Keep egui's `pixels_per_point` on the monitor scale under the tray
+    /// anchor before each pass. Winit's native scale can be stale while the
+    /// parked window misses `WM_DPICHANGED`, and a stale zoom factor applied
+    /// on top of a native scale that later catches up would composite to the
+    /// wrong scale for a frame. A zoom factor set here is applied at the start
+    /// of this pass, so viewport commands sent this pass already convert with
+    /// the corrected scale.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let Some(target) = self
+            .anchor
+            .and_then(|(x, y)| tray::monitor_dpi_scale_at(x, y))
+        else {
+            return;
+        };
+        let native = raw_input
+            .viewports
+            .get(&raw_input.viewport_id)
+            .and_then(|viewport| viewport.native_pixels_per_point)
+            .unwrap_or(1.0)
+            .max(0.25);
+        let effective = ctx.zoom_factor() * native;
+        if (effective - target).abs() <= 0.001 {
+            return;
+        }
+        ctx.set_zoom_factor((target / native).max(0.25));
+        self.force_settle = true;
+        self.resync_pending = true;
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Runs even while the flyout is hidden, so the window is clean before
         // it is ever shown.
         crate::ensure_borderless_window_policy(frame);
+        self.handle_close_request(ctx);
+
+        // Normally handled before the pass by `raw_input_hook`. This catches
+        // an anchor that only arrived later in the pass: a new zoom factor
+        // applies on the next pass, so leave pending work for then.
+        if self.sync_scale(ctx) {
+            ctx.request_repaint();
+            return;
+        }
+
+        self.sync_track_limits(ctx);
+
+        // A scale correction applied on this pass; if the flyout is already on
+        // screen, run the geometry back through the settle path so a window
+        // size set by the old scale (or by winit's own DPI handler using the
+        // old scale) is corrected before the next frame.
+        if std::mem::take(&mut self.resync_pending)
+            && self.visible
+            && self.reveal_phase == RevealPhase::Shown
+        {
+            self.reveal_phase = RevealPhase::Settling;
+            self.settle_frames = 0;
+        }
 
         // Tell egui the truth about viewport focus. eframe's 0.37 `App::ui`
         // path can leave `InputState::focused` false for a window that Windows
@@ -1142,8 +1284,10 @@ impl eframe::App for PiDaTrayApp {
         }
 
         self.sync_tray();
+        if let Some(settle) = self.pending_show.take() {
+            self.show(ctx, None, settle);
+        }
         self.drain_tray_actions(ctx);
-        self.handle_close_request(ctx);
 
         if self.visible {
             if self.reveal_phase == RevealPhase::Shown {
